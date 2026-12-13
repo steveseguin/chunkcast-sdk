@@ -10,7 +10,7 @@ when fallback is needed.
 Use Go 1.26 or newer.
 
 ```sh
-go install github.com/steveseguin/chunkcast-sdk/go/cmd/chunkcast-publish@v0.1.0-beta.1
+go install github.com/steveseguin/chunkcast-sdk/go/cmd/chunkcast-publish@v0.1.0-beta.2
 ```
 
 To build a local checkout, run `go build ./cmd/chunkcast-publish` from this directory.
@@ -60,7 +60,7 @@ Stop the helper with the destination and wait for it to exit.
 Add the module to your application.
 
 ```sh
-go get github.com/steveseguin/chunkcast-sdk/go@v0.1.0-beta.1
+go get github.com/steveseguin/chunkcast-sdk/go@v0.1.0-beta.2
 ```
 
 Pass a live fragmented MP4 reader to `Publish` and use the callback to show the link.
