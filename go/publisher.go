@@ -33,6 +33,12 @@ type Event struct {
 	SignedChunksSent     uint64 `json:"signedChunksSent"`
 	MeshBytesSent        uint64 `json:"meshBytesSent"`
 	RelayIngestBytesSent uint64 `json:"relayIngestBytesSent"`
+	RepairCacheMisses    uint64 `json:"repairCacheMisses"`
+	RepairQueueRejects   uint64 `json:"repairQueueRejects"`
+	RepairHistoryHits    uint64 `json:"repairHistoryHits"`
+	RepairHistoryBytes   int    `json:"repairHistoryBytes"`
+	RelayResumeChunks    uint64 `json:"relayResumeChunks"`
+	RelayResumeMisses    uint64 `json:"relayResumeMisses"`
 }
 
 func local(u *url.URL) bool {
@@ -87,19 +93,31 @@ func readMP4(ctx context.Context, r io.Reader, out chan<- input) {
 }
 
 type publisher struct {
-	cfg    Config
-	stream *broadcast
-	init   []byte
-	tracks tracks
-	source <-chan input
-	notify func(Event)
-	stats  Event
+	unsentLimit int
+	cfg         Config
+	stream      *broadcast
+	init        []byte
+	tracks      tracks
+	source      <-chan input
+	notify      func(Event)
+	stats       Event
 }
 
 // Publish owns src and closes it on return. Supply a paced, live stream
 // whose Close unblocks Read. The callback runs serially and must return
 // promptly. Cancel ctx to stop. Each call creates a fresh signing identity.
 func Publish(ctx context.Context, src io.ReadCloser, cfg Config, notify func(Event)) error {
+	return publish(ctx, src, cfg, notify, 4<<20)
+}
+
+// PublishWithExtendedRecovery allows 16 MiB of unsent media per established
+// peer and up to 56 MiB of shared history for short high-bitrate stalls.
+// The per-peer queue still holds at most 16 pairs.
+func PublishWithExtendedRecovery(ctx context.Context, src io.ReadCloser, cfg Config, notify func(Event)) error {
+	return publish(ctx, src, cfg, notify, extendedPeerLimit)
+}
+
+func publish(ctx context.Context, src io.ReadCloser, cfg Config, notify func(Event), unsentLimit int) error {
 	if src == nil {
 		return errors.New("missing fragmented MP4 input")
 	}
@@ -128,7 +146,7 @@ func Publish(ctx context.Context, src io.ReadCloser, cfg Config, notify func(Eve
 	if err != nil {
 		return err
 	}
-	p := publisher{cfg: cfg, stream: b, init: first.data, tracks: t, source: source, notify: notify}
+	p := publisher{cfg: cfg, stream: b, init: first.data, tracks: t, source: source, notify: notify, unsentLimit: unsentLimit}
 	for attempts := 0; ; attempts++ {
 		s := session{publisher: &p, peers: make(map[string]*peer)}
 		done, err := s.run(ctx)
@@ -145,6 +163,7 @@ func Publish(ctx context.Context, src io.ReadCloser, cfg Config, notify func(Eve
 			return errors.New("Chunkcast connection failed after retries")
 		}
 		p.stats.MeshOpenPeers, p.stats.ViewerCount = 0, 0
+		p.stats.RepairHistoryBytes = 0
 		p.emit("reconnecting")
 		// Drain live input during the outage. A new connection starts a
 		// new signed segment on a fresh keyframe, with the same link.
@@ -193,6 +212,11 @@ type session struct {
 	initPair          pair
 	cache             []pair
 	cacheBytes        int
+	repairTail        []pair
+	repairTailBytes   int
+	resumeNext        uint32
+	resumeTick        <-chan time.Time
+	resumeMark        object
 }
 
 // done is false only for a transport failure that can be retried.
@@ -264,6 +288,10 @@ func (s *session) run(ctx context.Context) (done bool, err error) {
 				return false, err
 			}
 			s.emit("stats")
+		case <-s.resumeTick:
+			if err := s.resumeRelay(); err != nil {
+				return false, err
+			}
 		case <-pump.C:
 			if err := s.pumpPeers(); err != nil {
 				return false, err
@@ -273,6 +301,9 @@ func (s *session) run(ctx context.Context) (done bool, err error) {
 				if in.err == io.EOF {
 					if !s.live {
 						return true, errKey
+					}
+					if err := s.finishResume(); err != nil {
+						return true, err
 					}
 					s.emit("stats")
 					return true, nil
@@ -295,7 +326,8 @@ func (s *session) publish(data []byte) (bool, error) {
 		return false, nil
 	}
 	if !s.live {
-		s.header = s.stream.begin(s.tracks)
+		_, limit := s.relayHistoryLimits()
+		s.header = s.stream.begin(s.tracks, limit)
 		var err error
 		s.initPair, err = s.stream.sign(s.init, false)
 		if err != nil {
@@ -313,14 +345,8 @@ func (s *session) publish(data []byte) (bool, error) {
 		return true, err
 	}
 	s.stats.SignedChunksSent++
-	s.cache = append(s.cache, next)
-	s.cacheBytes += next.size()
-	for len(s.cache) > 160 || s.cacheBytes > 8<<20 {
-		s.cacheBytes -= s.cache[0].size()
-		s.cache[0] = pair{}
-		s.cache = s.cache[1:]
-	}
-	if s.demand {
+	s.cachePair(next)
+	if s.demand && s.resumeTick == nil {
 		if err := s.relay(next.signature, next.media); err != nil {
 			return false, err
 		}
@@ -330,6 +356,48 @@ func (s *session) publish(data []byte) (bool, error) {
 		s.emit("live")
 	}
 	return false, nil
+}
+
+const (
+	repairWindow              = 2500 * time.Millisecond
+	extendedPeerLimit         = 16 << 20
+	relayReplayBytesPerSecond = 28 << 20
+)
+
+func (s *session) relayHistoryLimits() (time.Duration, int) {
+	if s.unsentLimit == extendedPeerLimit {
+		return 4500 * time.Millisecond, 56 << 20
+	}
+	return repairWindow, 32 << 20
+}
+
+// Startup uses the ordinary cache. Exact repairs and targeted relay
+// resumes can also read the bounded prefix evicted by high bitrates.
+func (s *session) cachePair(next pair) {
+	window, limit := s.relayHistoryLimits()
+	s.cache = append(s.cache, next)
+	s.cacheBytes += next.size()
+	for len(s.cache) > 160 || s.cacheBytes > 8<<20 {
+		if len(s.cache) <= 160 {
+			for _, p := range s.peers {
+				p.retainUnsent(s.cache[0], s.unsentLimit)
+			}
+			if next.signedAt.Sub(s.cache[0].signedAt) < window {
+				s.repairTail = append(s.repairTail, s.cache[0])
+				s.repairTailBytes += s.cache[0].size()
+			}
+		}
+		s.cacheBytes -= s.cache[0].size()
+		s.cache[0] = pair{}
+		s.cache = s.cache[1:]
+	}
+	for len(s.repairTail) > 0 && (len(s.repairTail)+len(s.cache) > 160 ||
+		s.repairTailBytes+s.cacheBytes > limit || next.signedAt.Sub(s.repairTail[0].signedAt) >= window) {
+		s.repairTailBytes -= s.repairTail[0].size()
+		s.repairTail[0] = pair{}
+		s.repairTail = s.repairTail[1:]
+	}
+	s.stats.RepairHistoryBytes = s.cacheBytes + s.repairTailBytes
 }
 
 func (s *session) write(b []byte) error {
@@ -372,6 +440,7 @@ type signal struct {
 	DownstreamPeerIDs        []string
 	Data                     peerSignal
 	Demand, ReplayBaseOnly   bool
+	ActiveRelaySeeders       int
 	ReplayTargetPeerID       string
 	ReplaySegmentID          int64
 	ReplayFromSequence       uint32
@@ -411,9 +480,16 @@ func (s *session) receive(frame []byte) error {
 		}
 	case "relay-ingest":
 		replay := m.Demand && (!s.demand || m.ReplayTargetPeerID != "")
+		first := !s.demand && m.ActiveRelaySeeders == 1
 		s.demand = m.Demand
+		if !s.demand && s.resumeTick != nil {
+			return s.endResume()
+		}
 		if replay && s.live {
-			return s.replay(m)
+			if err := s.finishResume(); err != nil {
+				return err
+			}
+			return s.replay(m, first)
 		}
 	}
 	return nil
@@ -421,7 +497,7 @@ func (s *session) receive(frame []byte) error {
 
 // Targeted replay markers keep another active relay seed from receiving
 // the joining seed's initialization and history.
-func (s *session) replay(m signal) error {
+func (s *session) replay(m signal, first bool) error {
 	mark := object{"type": "relay-ingest-replay", "targetPeerId": m.ReplayTargetPeerID, "replayId": rand.Text(), "action": "start"}
 	if m.ReplayTargetPeerID != "" {
 		if err := s.signal(mark); err != nil {
@@ -432,8 +508,17 @@ func (s *session) replay(m signal) error {
 		return err
 	}
 	start := s.startup()
-	if m.ReplayBaseOnly && m.ReplaySegmentID == s.stream.segment && (s.cached(m.ReplayFromSequence) != nil || m.ReplayFromSequence == s.stream.seq) {
-		start = m.ReplayFromSequence
+	if m.ReplayBaseOnly && m.ReplaySegmentID == s.stream.segment {
+		seq := m.ReplayFromSequence
+		if first && m.ReplayTargetPeerID != "" && s.resumePair(seq) != nil {
+			s.resumeNext, s.resumeMark = seq, mark
+			return s.resumeRelay()
+		}
+		if s.cached(seq) != nil || seq == s.stream.seq {
+			start = seq
+		} else if seq > 0 {
+			s.stats.RelayResumeMisses++
+		}
 	}
 	for i := start; i < s.stream.seq; i++ {
 		p := s.cached(i)
@@ -444,6 +529,76 @@ func (s *session) replay(m signal) error {
 	if m.ReplayTargetPeerID != "" {
 		mark["action"] = "end"
 		return s.signal(mark)
+	}
+	return nil
+}
+
+// A targeted replay excludes other relay viewers, so only pace a lone
+// seed. Continue signing and pumping WebRTC while the relay catches up.
+func (s *session) resumePair(seq uint32) *pair {
+	if p := s.cached(seq); p != nil {
+		return p
+	}
+	window, _ := s.relayHistoryLimits()
+	return s.historyPair(seq, time.Now(), window)
+}
+
+func (s *session) historyPair(seq uint32, now time.Time, window time.Duration) *pair {
+	if len(s.repairTail) == 0 {
+		return nil
+	}
+	i := seq - s.repairTail[0].seq
+	if i >= uint32(len(s.repairTail)) || s.repairTail[i].seq != seq {
+		return nil
+	}
+	if now.Sub(s.repairTail[i].signedAt) >= window {
+		return nil
+	}
+	return &s.repairTail[i]
+}
+
+func (s *session) endResume() error {
+	mark := s.resumeMark
+	s.resumeTick, s.resumeMark = nil, nil
+	mark["action"] = "end"
+	return s.signal(mark)
+}
+
+func (s *session) resumeRelay() error {
+	p := s.resumePair(s.resumeNext)
+	if p == nil {
+		s.stats.RelayResumeMisses++
+		s.resumeNext = s.startup()
+		p = s.cached(s.resumeNext)
+		if p == nil {
+			return s.endResume()
+		}
+	}
+	if err := s.relay(p.signature, p.media); err != nil {
+		return err
+	}
+	s.stats.RelayResumeChunks++
+	s.resumeNext++
+	if s.resumeNext == s.stream.seq {
+		return s.endResume()
+	}
+	// Leave space between pairs instead of submitting the full retained
+	// range to the relay's per-viewer queue in one burst.
+	s.resumeTick = time.After(time.Duration(p.size()) * time.Second / relayReplayBytesPerSecond)
+	return nil
+}
+
+// Finish the ordered range before a second seed's marker or end of input.
+func (s *session) finishResume() error {
+	for s.resumeTick != nil {
+		select {
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case <-s.resumeTick:
+			if err := s.resumeRelay(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

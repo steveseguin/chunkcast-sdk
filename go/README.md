@@ -1,6 +1,6 @@
 # Native Chunkcast publisher
 
-Publish H.264 video with optional AAC-LC audio from Go or any app that
+Publish H.264 video, AAC-LC audio or both from Go or any app that
 can start a child process. This experimental publisher creates signed,
 one-time broadcasts. The relay assigns WebRTC peers and requests media
 when fallback is needed.
@@ -10,7 +10,7 @@ when fallback is needed.
 Use Go 1.26 or newer.
 
 ```sh
-go install github.com/steveseguin/chunkcast-sdk/go/cmd/chunkcast-publish@v0.1.0-beta.2
+go install github.com/steveseguin/chunkcast-sdk/go/cmd/chunkcast-publish@v0.1.0-beta.3
 ```
 
 To build a local checkout, run `go build ./cmd/chunkcast-publish` from this directory.
@@ -30,6 +30,25 @@ On Windows, use `chunkcast-publish.exe` after the pipe. Share the entire
 or close the input to end the broadcast. Omit `-re` for a live source.
 Use `-c:a copy` when the audio is already AAC-LC.
 
+For audio only, replace the two `-map` options and `-c:v copy` with
+`-map 0:a:0`.
+
+For high-bitrate streams with brief upload stalls, use `-extended-recovery`
+or call `PublishWithExtendedRecovery` in Go. This raises the unsent media
+limit per connected peer from 4 MiB to 16 MiB. Both modes keep at most
+16 unsent pairs and use the same live send queue.
+
+The publisher shares one history across viewers. When the 8 MiB startup cache
+fills, peer repairs can use up to 2.5 seconds of recent media. The first
+viewer switching to relay can resume from this history at a paced rate.
+Extended recovery increases the relay resume window to 4.5 seconds.
+The total history limit is 32 MiB by default or 56 MiB with extended
+recovery, with at most 160 signed pairs in either mode.
+
+Check `relayResumeChunks` for paced replay and `relayResumeMisses` for
+requests that fell back to keyframe startup. For peer repairs, check
+`repairCacheMisses` and `repairQueueRejects`.
+
 ## Embed in a desktop app
 
 Start one helper per destination using an absolute path. Pipe FFmpeg's
@@ -43,7 +62,7 @@ Read one JSON object per line from stdout. Keep the link out of logs.
 | --- | --- |
 | `live` | Enable sharing of `link`. The same link returns after reconnecting. |
 | `stats` | Show `viewerCount` and `meshOpenPeers`. Use changes in `meshBytesSent` and `relayIngestBytesSent` to calculate upload rates. |
-| `reconnecting` | Keep supplying live media. The next segment starts on a keyframe. |
+| `reconnecting` | Keep supplying live media. Video resumes at the next keyframe. |
 
 The byte counters measure media submitted to each transport, including
 replays. `signedChunksSent` counts signed chunks, including initialization.
@@ -60,7 +79,7 @@ Stop the helper with the destination and wait for it to exit.
 Add the module to your application.
 
 ```sh
-go get github.com/steveseguin/chunkcast-sdk/go@v0.1.0-beta.2
+go get github.com/steveseguin/chunkcast-sdk/go@v0.1.0-beta.3
 ```
 
 Pass a live fragmented MP4 reader to `Publish` and use the callback to show the link.

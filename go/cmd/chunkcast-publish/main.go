@@ -18,6 +18,7 @@ func main() {
 	flag.StringVar(&cfg.RelayURL, "relay", "", "Fastcast base URL")
 	flag.StringVar(&cfg.WatchURL, "watch", "", "watch page URL")
 	flag.IntVar(&cfg.MaxPeers, "peers", 5, "direct viewer limit (1-5)")
+	extended := flag.Bool("extended-recovery", false, "retain up to 16 MiB of unsent media per peer for high-bitrate streams")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		flag.Usage()
@@ -26,7 +27,11 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 	out := json.NewEncoder(os.Stdout)
-	err := chunkcast.Publish(ctx, os.Stdin, cfg, func(e chunkcast.Event) {
+	publish := chunkcast.Publish
+	if *extended {
+		publish = chunkcast.PublishWithExtendedRecovery
+	}
+	err := publish(ctx, os.Stdin, cfg, func(e chunkcast.Event) {
 		if out.Encode(e) != nil {
 			cancel()
 		}

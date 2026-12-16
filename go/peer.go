@@ -33,6 +33,9 @@ type peer struct {
 	requests                               chan []byte
 	next, message                          uint32
 	started                                bool
+	unsent                                 []pair
+	unsentBytes                            int
+	lastCatchup, lastSigned                time.Time
 	stats                                  *Event
 }
 
@@ -132,9 +135,21 @@ func (p *peer) receive(in peerSignal, b *broadcast) {
 			p.pending = append(p.pending, *in.Candidate)
 		}
 	case len(in.StartupRequest) > 0 && p.started && time.Since(p.lastReplay) > 2*time.Second:
+		// Relay fallback can run ahead of this ordered channel. A repair
+		// miss must not discard the only remaining copy of the unsent head.
+		if len(p.unsent) > 0 || !p.lastCatchup.IsZero() {
+			var request struct{ Reason string }
+			if json.Unmarshal(in.StartupRequest, &request) == nil &&
+				(request.Reason == "repair-unavailable" || request.Reason == "repair-timeout") {
+				return
+			}
+		}
 		p.lastReplay = time.Now()
 		p.started = false
 		p.next = 0
+		p.unsent = nil
+		p.unsentBytes = 0
+		p.lastCatchup = time.Time{}
 	}
 }
 
@@ -174,7 +189,35 @@ func (s *session) pumpPeers() error {
 	return nil
 }
 
-const maxBuffered = 4 << 20
+const (
+	maxBuffered    = 4 << 20
+	maxMessage     = 16384
+	fragmentHeader = 17
+	fragmentData   = maxMessage - fragmentHeader
+)
+
+func fragmentCount(frame []byte) int {
+	if len(frame) <= maxMessage {
+		return 0
+	}
+	return (len(frame) + fragmentData - 1) / fragmentData
+}
+
+func (p pair) wireSize() uint64 {
+	return uint64(p.size() + fragmentHeader*(fragmentCount(p.signature)+fragmentCount(p.media)))
+}
+
+// Retain only signed pairs that an established channel has not sent yet.
+// All peers reference suffixes of the same evicted media. Neither repairs
+// nor new connections can read this tail.
+func (p *peer) retainUnsent(item pair, limit int) {
+	if !p.started || item.seq != p.next+uint32(len(p.unsent)) ||
+		len(p.unsent) >= 16 || p.unsentBytes+item.size() > limit {
+		return
+	}
+	p.unsent = append(p.unsent, item)
+	p.unsentBytes += item.size()
+}
 
 func (s *session) pump(p *peer) bool {
 	if p.pc.ConnectionState() == webrtc.PeerConnectionStateFailed || p.dc.ReadyState() == webrtc.DataChannelStateClosed {
@@ -210,15 +253,35 @@ func (s *session) pump(p *peer) bool {
 		}
 		p.started = true
 	}
-	if p.next < s.cache[0].seq {
+	if p.next+uint32(len(p.unsent)) < s.cache[0].seq {
 		return false
 	}
-	for next := s.cached(p.next); next != nil; next = s.cached(p.next) {
-		if p.dc.BufferedAmount()+uint64(next.size()) > maxBuffered {
+	for {
+		next := s.cached(p.next)
+		if len(p.unsent) > 0 {
+			next = &p.unsent[0]
+		} else if next == nil {
+			p.lastCatchup = time.Time{}
+			break
+		}
+		// After a cache overrun, pace the backlog at 1.5x its original
+		// cadence. A full-speed burst can overflow every downstream edge.
+		if !p.lastCatchup.IsZero() && time.Since(p.lastCatchup) < next.signedAt.Sub(p.lastSigned)*2/3 {
+			break
+		}
+		if p.dc.BufferedAmount()+next.wireSize() > maxBuffered {
 			break
 		}
 		if !p.sendPair(*next) {
 			return false
+		}
+		if len(p.unsent) > 0 || !p.lastCatchup.IsZero() {
+			p.lastCatchup, p.lastSigned = time.Now(), next.signedAt
+		}
+		if len(p.unsent) > 0 {
+			p.unsentBytes -= next.size()
+			p.unsent[0] = pair{}
+			p.unsent = p.unsent[1:]
 		}
 		p.next++
 	}
@@ -234,21 +297,34 @@ func (s *session) repair(p *peer, req []byte) bool {
 	p.lastRepair = time.Now()
 	result := append([]byte(nil), req...)
 	result[4] = 4
-	budget := p.dc.BufferedAmount()
+	// Reserve the result frame too, including its final status byte.
+	budget := p.dc.BufferedAmount() + uint64(len(result)+1)
+	var items [16]*pair
+	fromHistory := false
 	for i := uint32(0); i <= last-first; i++ {
 		item := s.cached(first + i)
 		if item == nil {
+			item = s.historyPair(first+i, p.lastRepair, repairWindow)
+			fromHistory = true
+		}
+		if item == nil {
+			s.stats.RepairCacheMisses++
 			return p.dc.Send(append(result, 0)) == nil
 		}
-		budget += uint64(item.size())
+		items[i] = item
+		budget += item.wireSize()
 	}
 	if budget > maxBuffered {
+		s.stats.RepairQueueRejects++
 		return p.dc.Send(append(result, 0)) == nil
 	}
-	for i := uint32(0); i <= last-first; i++ {
-		if !p.sendPair(*s.cached(first + i)) {
+	for _, item := range items[:last-first+1] {
+		if !p.sendPair(*item) {
 			return false
 		}
+	}
+	if fromHistory {
+		s.stats.RepairHistoryHits++
 	}
 	return p.dc.Send(append(result, 1)) == nil
 }
@@ -264,17 +340,15 @@ func (p *peer) write(b []byte) bool {
 }
 
 func (p *peer) send(frame []byte) bool {
-	const maxMessage = 16384
-	const capacity = maxMessage - 17
-	if len(frame) <= maxMessage {
+	count := fragmentCount(frame)
+	if count == 0 {
 		return p.write(frame)
 	}
 	p.message++
-	count := (len(frame) + capacity - 1) / capacity
 	for i := 0; i < count; i++ {
-		begin := i * capacity
-		end := min(begin+capacity, len(frame))
-		packet := make([]byte, 17+end-begin)
+		begin := i * fragmentData
+		end := min(begin+fragmentData, len(frame))
+		packet := make([]byte, fragmentHeader+end-begin)
 		copy(packet, "\x06CF\x01")
 		if i == 0 {
 			packet[4] |= 1
@@ -286,7 +360,7 @@ func (p *peer) send(frame []byte) bool {
 		le.PutUint16(packet[9:], uint16(i))
 		le.PutUint16(packet[11:], uint16(count))
 		le.PutUint32(packet[13:], uint32(len(frame)))
-		copy(packet[17:], frame[begin:end])
+		copy(packet[fragmentHeader:], frame[begin:end])
 		if !p.write(packet) {
 			return false
 		}

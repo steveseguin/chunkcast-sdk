@@ -15,8 +15,8 @@ const (
 )
 
 var (
-	errFormat = errors.New("expected fragmented MP4 with H.264 video and optional AAC-LC audio")
-	errKey    = errors.New("no complete H.264 keyframe fragment")
+	errFormat = errors.New("expected fragmented MP4 with H.264 video, AAC-LC audio or both")
+	errKey    = errors.New("no complete startup fragment (video requires an H.264 keyframe)")
 	be        = binary.BigEndian
 )
 
@@ -132,10 +132,12 @@ func parseTracks(init []byte) (tracks, error) {
 			return t, errFormat
 		}
 	}
-	if t.video == 0 || t.audio == t.video {
+	if t.audio == t.video {
 		return t, errFormat
 	}
-	if t.audio != 0 {
+	if t.video == 0 {
+		t.mime = "audio/mp4;codecs=\"mp4a.40.2"
+	} else if t.audio != 0 {
 		t.mime += ",mp4a.40.2"
 	}
 	t.mime += "\""
@@ -170,7 +172,7 @@ func aacLC(esds []byte) bool {
 }
 
 // Start or replay only at a complete fragment containing every declared
-// track and an IDR as the first video picture. FFmpeg writes moof-relative
+// track. If video is present, its first picture must be an IDR. FFmpeg writes moof-relative
 // offsets and four-byte AVC NAL lengths with the documented muxer flags.
 func (t tracks) randomAccess(pair []byte) bool {
 	var video, audio bool
@@ -188,7 +190,7 @@ func (t tracks) randomAccess(pair []byte) bool {
 		switch {
 		case id == t.audio && id != 0 && !audio:
 			audio = true
-		case id == t.video && !video:
+		case id == t.video && id != 0 && !video:
 			for pos+5 <= len(pair) {
 				n := be.Uint32(pair[pos:])
 				if n == 0 || n > uint32(len(pair)-pos-4) {
@@ -208,5 +210,5 @@ func (t tracks) randomAccess(pair []byte) bool {
 			return false
 		}
 	}
-	return video && (t.audio == 0 || audio)
+	return (t.video == 0 || video) && (t.audio == 0 || audio)
 }

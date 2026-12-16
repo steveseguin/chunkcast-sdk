@@ -62,13 +62,14 @@ func newBroadcast(cfg Config) (*broadcast, error) {
 	return b, nil
 }
 
-func (b *broadcast) begin(t tracks) []byte {
+func (b *broadcast) begin(t tracks, relayResumeBytes int) []byte {
 	b.seq = 0
 	b.previous = [32]byte{}
 	b.segment = max(b.segment+1, time.Now().UnixMilli())
 	return jsonFrame(frameHeader, object{
-		"type": "chunkcast-webm", "version": 1, "room": b.room, "streamId": b.stream,
-		"timestamp": b.segment, "mimeType": t.mime, "hasVideo": true, "hasAudio": t.audio != 0,
+		"relayResumeBytes": relayResumeBytes,
+		"type":             "chunkcast-webm", "version": 1, "room": b.room, "streamId": b.stream,
+		"timestamp": b.segment, "mimeType": t.mime, "hasVideo": t.video != 0, "hasAudio": t.audio != 0,
 		"signature": object{"enabled": true, "version": 1, "alg": algorithm, "publicKey": b.public,
 			"streamId": b.stream, "segmentId": b.segment},
 	})
@@ -78,6 +79,7 @@ type pair struct {
 	seq              uint32
 	keyframe         bool
 	signature, media []byte
+	signedAt         time.Time
 }
 
 func (p pair) size() int { return len(p.signature) + len(p.media) }
@@ -85,7 +87,8 @@ func (p pair) size() int { return len(p.signature) + len(p.media) }
 // Chunkcast v1 signs the media hash, its predecessor, both identities and
 // the segment cursor. WebCrypto expects fixed-width r || s, not ASN.1.
 func (b *broadcast) sign(data []byte, keyframe bool) (pair, error) {
-	now := time.Now().UnixMilli()
+	signedAt := time.Now()
+	now := signedAt.UnixMilli()
 	hash := sha256.Sum256(data)
 	buf := le.AppendUint16([]byte{1}, uint16(len(b.room)))
 	buf = le.AppendUint16(buf, uint16(len(b.stream)))
@@ -108,7 +111,7 @@ func (b *broadcast) sign(data []byte, keyframe bool) (pair, error) {
 		"v": 1, "alg": algorithm, "sid": b.stream, "sg": b.segment, "seq": b.seq, "ts": now,
 		"ch": hash[:], "ph": b.previous[:], "sig": raw,
 	})
-	result := pair{b.seq, keyframe, sig, append([]byte{frameMedia}, data...)}
+	result := pair{b.seq, keyframe, sig, append([]byte{frameMedia}, data...), signedAt}
 	b.previous = hash
 	b.seq++
 	return result, nil
