@@ -214,9 +214,17 @@ type session struct {
 	cacheBytes        int
 	repairTail        []pair
 	repairTailBytes   int
-	resumeNext        uint32
 	resumeTick        <-chan time.Time
-	resumeMark        object
+	resumes           []relayResume
+	relayLive         bool
+}
+
+type relayResume struct {
+	target string
+	mark   object
+	next   uint32
+	due    time.Time
+	leased bool
 }
 
 // done is false only for a transport failure that can be retried.
@@ -346,7 +354,7 @@ func (s *session) publish(data []byte) (bool, error) {
 	}
 	s.stats.SignedChunksSent++
 	s.cachePair(next)
-	if s.demand && s.resumeTick == nil {
+	if s.demand && (s.resumeTick == nil || s.relayLive) {
 		if err := s.relay(next.signature, next.media); err != nil {
 			return false, err
 		}
@@ -441,6 +449,7 @@ type signal struct {
 	Data                     peerSignal
 	Demand, ReplayBaseOnly   bool
 	ActiveRelaySeeders       int
+	ReplayLease              uint64
 	ReplayTargetPeerID       string
 	ReplaySegmentID          int64
 	ReplayFromSequence       uint32
@@ -470,6 +479,7 @@ func (s *session) receive(frame []byte) error {
 			s.assign(m.DownstreamPeerIDs)
 		}
 	case "peer-left":
+		s.cancelResume(m.PeerID)
 		if p := s.peers[m.PeerID]; p != nil {
 			p.close()
 			delete(s.peers, m.PeerID)
@@ -482,13 +492,20 @@ func (s *session) receive(frame []byte) error {
 		replay := m.Demand && (!s.demand || m.ReplayTargetPeerID != "")
 		first := !s.demand && m.ActiveRelaySeeders == 1
 		s.demand = m.Demand
-		if !s.demand && s.resumeTick != nil {
-			return s.endResume()
+		if !s.demand {
+			if len(s.resumes) > 0 && !s.resumes[0].leased {
+				return s.endLegacyResume()
+			}
+			s.resumes, s.resumeTick = nil, nil
 		}
 		if replay && s.live {
-			if err := s.finishResume(); err != nil {
-				return err
+			// Older relays keep one exclusive target until the end marker.
+			if len(s.resumes) > 0 && !s.resumes[0].leased {
+				if err := s.finishResume(); err != nil {
+					return err
+				}
 			}
+			s.relayLive = !first
 			return s.replay(m, first)
 		}
 	}
@@ -499,6 +516,10 @@ func (s *session) receive(frame []byte) error {
 // the joining seed's initialization and history.
 func (s *session) replay(m signal, first bool) error {
 	mark := object{"type": "relay-ingest-replay", "targetPeerId": m.ReplayTargetPeerID, "replayId": rand.Text(), "action": "start"}
+	if m.ReplayLease != 0 {
+		mark["replayLease"] = m.ReplayLease
+		s.cancelResume(m.ReplayTargetPeerID)
+	}
 	if m.ReplayTargetPeerID != "" {
 		if err := s.signal(mark); err != nil {
 			return err
@@ -510,9 +531,9 @@ func (s *session) replay(m signal, first bool) error {
 	start := s.startup()
 	if m.ReplayBaseOnly && m.ReplaySegmentID == s.stream.segment {
 		seq := m.ReplayFromSequence
-		if first && m.ReplayTargetPeerID != "" && s.resumePair(seq) != nil {
-			s.resumeNext, s.resumeMark = seq, mark
-			return s.resumeRelay()
+		if (first || m.ReplayLease != 0) && m.ReplayTargetPeerID != "" && s.resumePair(seq) != nil {
+			return s.sendResumePair(relayResume{target: m.ReplayTargetPeerID, mark: mark,
+				next: seq, leased: m.ReplayLease != 0})
 		}
 		if s.cached(seq) != nil || seq == s.stream.seq {
 			start = seq
@@ -533,8 +554,6 @@ func (s *session) replay(m signal, first bool) error {
 	return nil
 }
 
-// A targeted replay excludes other relay viewers, so only pace a lone
-// seed. Continue signing and pumping WebRTC while the relay catches up.
 func (s *session) resumePair(seq uint32) *pair {
 	if p := s.cached(seq); p != nil {
 		return p
@@ -557,38 +576,84 @@ func (s *session) historyPair(seq uint32, now time.Time, window time.Duration) *
 	return &s.repairTail[i]
 }
 
-func (s *session) endResume() error {
-	mark := s.resumeMark
-	s.resumeTick, s.resumeMark = nil, nil
+func (s *session) endLegacyResume() error {
+	mark := s.resumes[0].mark
+	s.resumeTick, s.resumes = nil, nil
 	mark["action"] = "end"
 	return s.signal(mark)
 }
 
-func (s *session) resumeRelay() error {
-	p := s.resumePair(s.resumeNext)
-	if p == nil {
-		s.stats.RelayResumeMisses++
-		s.resumeNext = s.startup()
-		p = s.cached(s.resumeNext)
-		if p == nil {
-			return s.endResume()
+// A departed viewer or replacement lease no longer needs its old cursor.
+func (s *session) cancelResume(peerID string) {
+	for i, job := range s.resumes {
+		if job.leased && job.target == peerID {
+			s.resumes = append(s.resumes[:i], s.resumes[i+1:]...)
+			s.scheduleResume()
+			return
 		}
 	}
-	if err := s.relay(p.signature, p.media); err != nil {
-		return err
-	}
-	s.stats.RelayResumeChunks++
-	s.resumeNext++
-	if s.resumeNext == s.stream.seq {
-		return s.endResume()
-	}
-	// Leave space between pairs instead of submitting the full retained
-	// range to the relay's per-viewer queue in one burst.
-	s.resumeTick = time.After(time.Duration(p.size()) * time.Second / relayReplayBytesPerSecond)
-	return nil
 }
 
-// Finish the ordered range before a second seed's marker or end of input.
+// Only cursors are queued. All targets read the same bounded signed history.
+func (s *session) scheduleResume() {
+	s.resumeTick = nil
+	if len(s.resumes) == 0 {
+		return
+	}
+	for i := range s.resumes {
+		if s.resumes[i].due.Before(s.resumes[0].due) {
+			s.resumes[0], s.resumes[i] = s.resumes[i], s.resumes[0]
+		}
+	}
+	s.resumeTick = time.After(time.Until(s.resumes[0].due))
+}
+
+func (s *session) resumeRelay() error {
+	job := s.resumes[0]
+	s.resumes[0] = s.resumes[len(s.resumes)-1]
+	s.resumes = s.resumes[:len(s.resumes)-1]
+	if job.leased {
+		job.mark["action"] = "start"
+		if err := s.signal(job.mark); err != nil {
+			return err
+		}
+	}
+	return s.sendResumePair(job)
+}
+
+func (s *session) sendResumePair(job relayResume) error {
+	p := s.resumePair(job.next)
+	if p == nil {
+		s.stats.RelayResumeMisses++
+		job.next = s.startup()
+		p = s.cached(job.next)
+	}
+	if p != nil {
+		if err := s.relay(p.signature, p.media); err != nil {
+			return err
+		}
+		s.stats.RelayResumeChunks++
+		job.next++
+	}
+	more := p != nil && job.next != s.stream.seq
+	if more {
+		job.due = time.Now().Add(time.Duration(p.size()) * time.Second / relayReplayBytesPerSecond)
+		s.resumes = append(s.resumes, job)
+	}
+	s.scheduleResume()
+	// Pause only this lease between pairs. Already-live subscribers keep
+	// receiving the normal stream while the recovering viewer catches up.
+	if more && !job.leased {
+		return nil
+	}
+	job.mark["action"] = "end"
+	if more {
+		job.mark["action"] = "pause"
+	}
+	return s.signal(job.mark)
+}
+
+// Flush pending pairs at end of input or before another legacy replay.
 func (s *session) finishResume() error {
 	for s.resumeTick != nil {
 		select {

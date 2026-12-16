@@ -10,7 +10,7 @@ when fallback is needed.
 Use Go 1.26 or newer.
 
 ```sh
-go install github.com/steveseguin/chunkcast-sdk/go/cmd/chunkcast-publish@v0.1.0-beta.3
+go install github.com/steveseguin/chunkcast-sdk/go/cmd/chunkcast-publish@v0.1.0-beta.4
 ```
 
 To build a local checkout, run `go build ./cmd/chunkcast-publish` from this directory.
@@ -39,8 +39,9 @@ limit per connected peer from 4 MiB to 16 MiB. Both modes keep at most
 16 unsent pairs and use the same live send queue.
 
 The publisher shares one history across viewers. When the 8 MiB startup cache
-fills, peer repairs can use up to 2.5 seconds of recent media. The first
-viewer switching to relay can resume from this history at a paced rate.
+fills, peer repairs can use up to 2.5 seconds of recent media. Viewers switching
+to relay can resume from that history independently when the relay supports
+per-viewer replay. Older relays pace only the first viewer's recovery.
 Extended recovery increases the relay resume window to 4.5 seconds.
 The total history limit is 32 MiB by default or 56 MiB with extended
 recovery, with at most 160 signed pairs in either mode.
@@ -79,7 +80,7 @@ Stop the helper with the destination and wait for it to exit.
 Add the module to your application.
 
 ```sh
-go get github.com/steveseguin/chunkcast-sdk/go@v0.1.0-beta.3
+go get github.com/steveseguin/chunkcast-sdk/go@v0.1.0-beta.4
 ```
 
 Pass a live fragmented MP4 reader to `Publish` and use the callback to show the link.
