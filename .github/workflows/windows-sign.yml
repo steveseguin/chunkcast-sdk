@@ -35,6 +35,8 @@ jobs:
         shell: pwsh
         env:
           CGO_ENABLED: '0'
+          GOMAXPROCS: '1'
+          GOFLAGS: '-p=1'
         run: |
           Set-Location go
           go mod download
@@ -43,10 +45,17 @@ jobs:
           if ($LASTEXITCODE) { throw 'Invalid module' }
           foreach ($arch in 'x64','arm64') {
             $env:GOARCH = if ($arch -eq 'x64') { 'amd64' } else { 'arm64' }
-            go build -mod=readonly -trimpath -o "../payload/$arch/chunkcast-publish.exe" ./cmd/chunkcast-publish
+            # Keep the first binary outside the checkout so both builds record a clean revision.
+            $exe = "$env:RUNNER_TEMP/payload/$arch/chunkcast-publish.exe"
+            go build -mod=readonly -trimpath -o $exe ./cmd/chunkcast-publish
             if ($LASTEXITCODE) { throw "Build failed for $arch" }
+            $metadata = go version -m $exe
+            if ($LASTEXITCODE -or !($metadata -match "vcs\.revision=$env:GITHUB_SHA$") -or
+                !($metadata -match 'vcs\.modified=false$') -or !($metadata -match "GOARCH=$env:GOARCH$")) {
+              throw "Incorrect build metadata for $arch"
+            }
           }
-          Compress-Archive ../payload/* "$env:RUNNER_TEMP/input.zip"
+          Compress-Archive "$env:RUNNER_TEMP/payload/*" "$env:RUNNER_TEMP/input.zip"
       - name: Record exact signing input
         id: review
         shell: pwsh
