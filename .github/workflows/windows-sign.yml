@@ -1,0 +1,172 @@
+name: Build and sign Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      verify_run:
+        description: 'Optional previous signing run ID. Leave empty to build and sign.'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ inputs.verify_run && github.run_id || 'windows-signing' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: inputs.verify_run == '' && github.repository == 'steveseguin/chunkcast-sdk' && github.ref == 'refs/heads/main' && github.actor == 'steveseguin'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.review.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Cross-compile the publisher from the same revision
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          Set-Location go
+          go mod download
+          if ($LASTEXITCODE) { throw 'Module download failed' }
+          go mod verify
+          if ($LASTEXITCODE) { throw 'Invalid module' }
+          foreach ($arch in 'x64','arm64') {
+            $env:GOARCH = if ($arch -eq 'x64') { 'amd64' } else { 'arm64' }
+            go build -mod=readonly -trimpath -o "../payload/$arch/chunkcast-publish.exe" ./cmd/chunkcast-publish
+            if ($LASTEXITCODE) { throw "Build failed for $arch" }
+          }
+          Compress-Archive ../payload/* "$env:RUNNER_TEMP/input.zip"
+      - name: Record exact signing input
+        id: review
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash "$env:RUNNER_TEMP/input.zip").Hash
+          "digest=$hash" >> $env:GITHUB_OUTPUT
+          "Review commit $env:GITHUB_SHA and input.zip SHA-256 $hash before approving signing." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signing-input
+          path: ${{ runner.temp }}/input.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  sign:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 40
+    environment: windows-signing
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signing-input
+          path: ${{ runner.temp }}
+      - name: Verify approved input
+        shell: pwsh
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
+        run: |
+          if ((Get-FileHash "$env:RUNNER_TEMP/input.zip").Hash -cne $env:EXPECTED) { throw 'Signing input changed' }
+          Expand-Archive "$env:RUNNER_TEMP/input.zip" payload
+      - uses: steveseguin/desktop-studio-mixer/.github/actions/windows-signing@36e8c862566de2345bfc3932cd85f486183bb085
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign both architectures and build the distribution archives
+        shell: pwsh
+        run: |
+          $version = (Get-Content go/README.md -Raw | Select-String -Pattern 'cmd/chunkcast-publish@(v[0-9A-Za-z.\-]+)').Matches[0].Groups[1].Value
+          if (!$version) { throw 'Missing publisher version' }
+          New-Item -ItemType Directory downloads | Out-Null
+          foreach ($arch in 'x64','arm64') {
+            $exe = "payload/$arch/chunkcast-publish.exe"
+            & $env:WINDOWS_SIGNER $exe
+            Compress-Archive -Path $exe, LICENSE, go/README.md -DestinationPath "downloads/chunkcast-publish-$version-windows-$arch.zip"
+          }
+          Get-ChildItem downloads/*.zip | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash $_.FullName).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content downloads/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-windows
+          path: |
+            downloads/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    needs: sign
+    if: >-
+      always() && !cancelled() && github.repository == 'steveseguin/chunkcast-sdk' &&
+      github.ref == 'refs/heads/main' && github.actor == 'steveseguin' &&
+      (needs.sign.result == 'success' || (inputs.verify_run != '' && needs.sign.result == 'skipped'))
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require a signing run from this repository and branch
+        if: inputs.verify_run != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.verify_run }}
+        run: |
+          if ($env:RUN_ID -notmatch '^[1-9][0-9]{0,18}$') { throw 'Invalid run ID' }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:RUN_ID" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $run.path -ne '.github/workflows/windows-sign.yml' -or $run.event -ne 'workflow_dispatch' -or
+              $run.head_branch -ne 'main' -or $run.actor.login -ne 'steveseguin' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY) {
+            throw 'Only owner-initiated Windows signing runs on main can be verified'
+          }
+          "Rechecking signed downloads from commit $($run.head_sha) in run $env:RUN_ID" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-windows
+          path: signed
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.verify_run || github.run_id }}
+      - name: Verify the archive and publish fragmented audio to a loopback relay
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $zip = Get-Item "signed/*-windows-$env:ARCH.zip"
+          if ((Get-Content signed/SHA256SUMS.txt) -notcontains "$((Get-FileHash $zip.FullName).Hash)  $($zip.Name)") { throw 'Archive digest mismatch' }
+          Expand-Archive $zip.FullName app
+          $exe = (Get-Item app/chunkcast-publish.exe).FullName
+          $sig = Get-AuthenticodeSignature $exe
+          if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -cne 'Steve Seguin') { throw 'Invalid publisher signature' }
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 60) + 4)
+          $expected = if ($env:ARCH -eq 'arm64') { 0xaa64 } else { 0x8664 }
+          if ($machine -ne $expected) { throw 'Incorrect architecture' }
+          python -m pip install websockets==15.0.1 --disable-pip-version-check
+          if ($LASTEXITCODE) { throw 'Missing loopback relay dependency' }
+          python tests/windows-publish.py $exe
