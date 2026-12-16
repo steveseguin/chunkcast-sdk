@@ -54,6 +54,20 @@ jobs:
                 !($metadata -match 'vcs\.modified=false$') -or !($metadata -match "GOARCH=$env:GOARCH$")) {
               throw "Incorrect build metadata for $arch"
             }
+            $deps = go list -mod=readonly -deps -f '{{if .Module}}{{if not .Module.Main}}{{.Module.Dir}}{{end}}{{end}}' ./cmd/chunkcast-publish
+            if ($LASTEXITCODE -or !$deps) { throw 'Could not list publisher dependencies' }
+            $notices = "$env:RUNNER_TEMP/payload/$arch/THIRD-PARTY-NOTICES.txt"
+            $cache = go env GOMODCACHE
+            $root = go env GOROOT
+            foreach ($dir in @($root) + @($deps | Where-Object { $_ } | Sort-Object -Unique)) {
+              $name = if ($dir -eq $root) { 'Go' } else { $dir.Substring($cache.Length + 1).Replace('\', '/') }
+              $files = Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.BaseName -in 'LICENSE','COPYING','NOTICE','PATENTS' }
+              if (!($files.BaseName -match '^(LICENSE|COPYING)$')) { throw "Missing license for $name" }
+              foreach ($file in $files) {
+                "$name / $($file.Name)" | Add-Content $notices
+                Get-Content $file.FullName -Raw | Add-Content $notices
+              }
+            }
           }
           Compress-Archive "$env:RUNNER_TEMP/payload/*" "$env:RUNNER_TEMP/input.zip"
       - name: Record exact signing input
@@ -108,7 +122,7 @@ jobs:
           foreach ($arch in 'x64','arm64') {
             $exe = "payload/$arch/chunkcast-publish.exe"
             & $env:WINDOWS_SIGNER $exe
-            Compress-Archive -Path $exe, LICENSE, go/README.md -DestinationPath "downloads/chunkcast-publish-$version-windows-$arch.zip"
+            Compress-Archive -Path $exe, LICENSE, go/README.md, "payload/$arch/THIRD-PARTY-NOTICES.txt" -DestinationPath "downloads/chunkcast-publish-$version-windows-$arch.zip"
           }
           Get-ChildItem downloads/*.zip | ForEach-Object {
             '{0}  {1}' -f (Get-FileHash $_.FullName).Hash.ToLowerInvariant(), $_.Name

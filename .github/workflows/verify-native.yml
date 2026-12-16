@@ -50,16 +50,18 @@ jobs:
           esac
           test "$target" = "$PLATFORM-$ARCH"
           file="chunkcast-publish-$VERSION-$target.tar.gz"
-          gh release download "go/$VERSION" -p "$file" -p SHA256SUMS.txt
-          awk -v file="$file" '$2 == file' SHA256SUMS.txt | shasum -a 256 -c -
+          gh release download "go/$VERSION" -p "$file" -p 'SHA256SUMS*.txt'
+          awk -v file="$file" '$2 == file' SHA256SUMS*.txt | shasum -a 256 -c -
           mkdir app
           tar -xzf "$file" -C app
           test -x app/chunkcast-publish
           file app/chunkcast-publish
-      - name: Publish fragmented audio to a loopback relay
+      - name: Publish audio and live H.264 to a loopback relay
         shell: bash
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/verify"
-          "$RUNNER_TEMP/verify/bin/python" -m pip install websockets==15.0.1 --disable-pip-version-check
-          "$RUNNER_TEMP/verify/bin/python" tests/windows-publish.py ./app/chunkcast-publish
+          python="$RUNNER_TEMP/verify/bin/python"
+          "$python" -m pip install --only-binary=:all: websockets==15.0.1 imageio-ffmpeg==0.6.0 --disable-pip-version-check
+          ffmpeg=$("$python" -c 'import imageio_ffmpeg as ff; print(ff.get_ffmpeg_exe())')
+          "$python" tests/windows-publish.py ./app/chunkcast-publish "$ffmpeg"
